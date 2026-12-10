@@ -353,6 +353,8 @@ interface SavedSidePanel {
 }
 /** Fired on the note panel as it closes, before it leaves the document. */
 const NOTE_CLOSE_EVENT = 'url-preview-note-close';
+/** Two Escapes in the note panel this close together close it. */
+const PANEL_ESCAPE_MS = 500;
 
 /**
  * A vault note docked beside a note or board, as a URL preview docks: its title, the zoom of the URL panel, Open in tab
@@ -1146,6 +1148,8 @@ export default class LinkPreviewPlugin extends Plugin {
         returnFocusTo?: HTMLElement
     };
     private editorEscapeArmed = false;
+    /** The note panel and time of the last Escape inside it, so a quick second Escape closes it. */
+    private panelEscape: { panel: NoteSidePanel; at: number } | null = null;
     private lastMouseX = 0;
     private lastMouseY = 0;
     private lastMoveX = 0;
@@ -1441,6 +1445,12 @@ export default class LinkPreviewPlugin extends Plugin {
                     }
                 }
             };
+            // Obsidian closes an editor's Find on Escape before this listener too, moving focus to the note: note when
+            // focus leaves a Find bar, and let that Escape count as Find's, not as the first of a double Escape.
+            let findClosedAt = -1;
+            scope.registerDomEvent(doc, 'focusout', (e: FocusEvent) => {
+                if (e.target instanceof Element && e.target.closest('.document-search-container')) findClosedAt = performance.now();
+            }, { capture: true });
             const menus = new MutationObserver(noteMenuRemovals);
             menus.observe(doc.body, { childList: true });
             scope.register(() => menus.disconnect());
@@ -1449,6 +1459,7 @@ export default class LinkPreviewPlugin extends Plugin {
                 // roughly every 30 ms, which must not count as a deliberate second press.
                 if (e.key !== 'Escape') {
                     this.editorEscapeArmed = false;
+                    this.panelEscape = null;
                     return;
                 }
                 // The shortcut inside a previewed page filters these too; without it
@@ -1461,8 +1472,12 @@ export default class LinkPreviewPlugin extends Plugin {
                 // fields: docking with the mouse leaves focus on the toolbar's dock button,
                 // and excluding the whole toolbar left that panel with no Escape at all.
                 if (focused instanceof HTMLInputElement && focused.closest('.preview-buttons')) return;
-                // An open menu, popover or board search owns this Escape: closing a panel under it too loses the panel.
-                if (doc.querySelector('.menu, .agb-search')) return;
+                // An open menu, popover, dialog, suggester or board search owns this Escape: closing a panel under it too
+                // loses the panel, and it is no first press of a double Escape.
+                if (doc.querySelector('.menu, .agb-search, .modal-container, .prompt, .suggestion-container')) {
+                    this.panelEscape = null;
+                    return;
+                }
                 noteMenuRemovals(menus.takeRecords());
                 if (menuClosedAt >= e.timeStamp) return;
                 // A floating preview closes wherever focus is: unlike the panel, Escape is
@@ -1500,11 +1515,25 @@ export default class LinkPreviewPlugin extends Plugin {
                 // A note panel holds an editor, where Escape is an editing key: only its toolbar and divider close it. An
                 // active panel keeps an Escape that left focus nowhere: closing its Find in Reading view drops focus
                 // before this listener runs.
+                // In the note itself, a single Escape stays the editor's (Find, a selection, Vim); a quick second one,
+                // with nothing typed between, closes the panel.
                 for (const panel of [...this.notePanels]) {
-                    if (panel.doc !== doc) continue;
+                    if (panel.doc !== doc || !panel.host.isShown()) continue;
                     if (unfocused && !panel.isActive() || panel.divider.contains(focused) || focused?.closest('.preview-buttons') && panel.element.contains(focused)) {
                         panel.close();
                         closed = true;
+                    } else if (findClosedAt >= e.timeStamp || focused?.closest('.document-search-container') && panel.element.contains(focused)) {
+                        // This Escape closes the panel's Find; the next pair closes the panel.
+                        this.panelEscape = null;
+                    } else if (panel.element.contains(focused) || unfocused && panel.isActive()) {
+                        const last = this.panelEscape;
+                        if (last?.panel === panel && e.timeStamp - last.at < PANEL_ESCAPE_MS) {
+                            this.panelEscape = null;
+                            panel.close();
+                            closed = true;
+                        } else {
+                            this.panelEscape = { panel, at: e.timeStamp };
+                        }
                     }
                 }
                 if (closed) e.preventDefault();
@@ -3832,6 +3861,7 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
 
     forgetNotePanel(panel: NoteSidePanel) {
         this.notePanels.delete(panel);
+        if (this.panelEscape?.panel === panel) this.panelEscape = null;
     }
 
     /**
