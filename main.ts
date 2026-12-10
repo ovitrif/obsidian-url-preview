@@ -374,7 +374,7 @@ class NoteSidePanel extends DockedSidePanel {
      * A Markdown view of its own, outside the workspace layout: the note looks exactly as Reading view and Live Preview
      * show it in a tab (the panel's own renderer spaced lists apart, Ovi 21 Oct), and an edit saves as it does there.
      */
-    private readonly leaf: WorkspaceLeaf;
+    readonly leaf: WorkspaceLeaf;
     private readonly modeBtn: HTMLButtonElement;
     private readonly indents: MutationObserver;
     /** The notes this panel showed, in order, and where it stands among them (Ovi, 22 Oct: history like a tab's). */
@@ -389,6 +389,7 @@ class NoteSidePanel extends DockedSidePanel {
     /** Whether Ovi is working in the panel: its leaf is then the workspace's active one. */
     private engaged = false;
     private readonly workspaceRefs: EventRef[] = [];
+    private reassert?: number;
     private readonly stopEngage: () => void;
 
     constructor(doc: Document, file: TFile, host: HTMLElement, content: HTMLElement, plugin: LinkPreviewPlugin) {
@@ -466,7 +467,10 @@ class NoteSidePanel extends DockedSidePanel {
         // taken back. A tab switch moves focus into that tab, which ends the engagement first.
         this.workspaceRefs.push(workspace.on('active-leaf-change', leaf => {
             if (leaf === this.leaf || !this.engaged) return;
-            (doc.defaultView ?? window).setTimeout(() => {
+            const win = doc.defaultView ?? window;
+            if (this.reassert !== undefined) win.clearTimeout(this.reassert);
+            this.reassert = win.setTimeout(() => {
+                this.reassert = undefined;
                 const focused = doc.activeElement;
                 // A panel whose page went to the background (another tab chosen) stays out of it.
                 if (this.engaged && this.host.isShown() && (!focused || focused === doc.body || this.element.contains(focused))) this.activate();
@@ -645,11 +649,11 @@ class NoteSidePanel extends DockedSidePanel {
         const overlay = (target: EventTarget | null) => target instanceof Element && !!target.closest('.modal-container, .menu, .prompt, .suggestion-container, .tooltip, .notice-container');
         const press = (event: Event) => {
             if (inside(event.target)) this.engage();
-            else if (!overlay(event.target)) this.engaged = false;
+            else if (!overlay(event.target)) this.disengage();
         };
         const focus = (event: Event) => {
             if (inside(event.target)) this.engage();
-            else if (event.target instanceof Element && event.target.closest('.workspace-leaf')) this.engaged = false;
+            else if (event.target instanceof Element && event.target.closest('.workspace-leaf')) this.disengage();
         };
         doc.addEventListener('pointerdown', press, true);
         doc.addEventListener('focusin', focus, true);
@@ -662,6 +666,23 @@ class NoteSidePanel extends DockedSidePanel {
     private engage() {
         this.engaged = true;
         this.activate();
+    }
+
+    /**
+     * Gives the active leaf back to the page the panel sits on at once: a board control that stops its click keeps it from
+     * Obsidian, which would leave the panel active. A click on another leaf still makes that one active after this.
+     */
+    private disengage() {
+        this.engaged = false;
+        const beside = this.isActive() ? this.hostLeaf() : null;
+        if (beside) this.setActiveField(beside);
+    }
+
+    /** Sets the active leaf field alone: no `active-leaf-change`, which the board and Arc react to. */
+    setActiveField(leaf: WorkspaceLeaf | null) {
+        const active = this.plugin.app.workspace as unknown as ActiveLeafField;
+        active.activeLeaf = leaf;
+        active._activeEditor = null;
     }
 
     isActive(): boolean {
@@ -678,8 +699,7 @@ class NoteSidePanel extends DockedSidePanel {
         const beside = this.hostLeaf();
         if (!beside) return false;
         this.engaged = false;
-        (this.plugin.app.workspace as unknown as ActiveLeafField).activeLeaf = null;
-        this.plugin.app.workspace.setActiveLeaf(beside, { focus: false });
+        this.setActiveField(beside);
         return true;
     }
 
@@ -689,7 +709,7 @@ class NoteSidePanel extends DockedSidePanel {
     }
 
     /** The leaf of the page the panel sits on. */
-    private hostLeaf(): WorkspaceLeaf | null {
+    hostLeaf(): WorkspaceLeaf | null {
         let beside: WorkspaceLeaf | null = null;
         this.plugin.app.workspace.iterateAllLeaves(leaf => {
             if (!beside && leaf !== this.leaf && leaf.view.containerEl.contains(this.host)) beside = leaf;
@@ -699,10 +719,8 @@ class NoteSidePanel extends DockedSidePanel {
 
     /** Makes the panel's leaf the workspace's active one, the part of `setActiveLeaf` a leaf outside the layout needs. */
     private activate() {
-        const active = this.plugin.app.workspace as unknown as ActiveLeafField;
-        if (active.activeLeaf === this.leaf || !this.element.isConnected) return;
-        active.activeLeaf = this.leaf;
-        active._activeEditor = null;
+        if (this.isActive() || !this.element.isConnected) return;
+        this.setActiveField(this.leaf);
     }
 
     private syncMode() {
@@ -818,12 +836,13 @@ class NoteSidePanel extends DockedSidePanel {
     protected closed() {
         this.indents.disconnect();
         this.stopEngage();
+        if (this.reassert !== undefined) (this.doc.defaultView ?? window).clearTimeout(this.reassert);
         const workspace = this.plugin.app.workspace;
         for (const ref of this.workspaceRefs) workspace.offref(ref);
         // The page the panel sat on becomes active again, as closing a tab activates its neighbour.
         const active = workspace as unknown as ActiveLeafField;
         if (active.activeLeaf === this.leaf) {
-            active.activeLeaf = null;
+            this.setActiveField(null);
             const next = this.hostLeaf() ?? workspace.getMostRecentLeaf();
             if (next) workspace.setActiveLeaf(next, { focus: false });
         }
@@ -3828,10 +3847,23 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
             // Obsidian reports a command with a check as run whether or not it acted, so its check is asked first.
             const check = (command as { checkCallback?: (checking: boolean) => unknown }).checkCallback;
             const panel = live && check ? [...this.notePanels].find(candidate => candidate.isActive()) : undefined;
-            if (!panel || !check || check(true) || !panel.handBack()) return run();
-            const ran = run();
-            if (panel.hasFocus()) panel.takeBack();
-            return ran;
+            const beside = panel?.hostLeaf();
+            if (!panel || !check || !beside || check.call(command, true)) return run();
+            // Asked of the panel's tab with the field alone; a command neither can take leaves the panel as it was.
+            let besideCan = false;
+            panel.setActiveField(beside);
+            try {
+                besideCan = !!check.call(command, true);
+            } finally {
+                if (!besideCan) panel.setActiveField(panel.leaf);
+            }
+            if (!besideCan) return run();
+            panel.handBack();
+            try {
+                return run();
+            } finally {
+                if (panel.hasFocus()) panel.takeBack();
+            }
         };
         commands.executeCommand = patched;
         // Another plugin may wrap it after this one: only a wrapper still on top is taken off, else it passes through.
