@@ -27,6 +27,7 @@ import {
     setIcon,
     setTooltip,
 } from 'obsidian';
+import type { EventRef } from 'obsidian';
 
 type ModifierKeyType = 'meta' | 'ctrl' | 'alt' | 'shift';
 type ResizeDirection = 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
@@ -383,6 +384,12 @@ class NoteSidePanel extends DockedSidePanel {
     private readonly forwardBtn: HTMLButtonElement;
     // Live Preview first: a note opened beside the board is usually opened to edit (Ovi, 3 Nov).
     private static mode: NotePanelMode = 'source';
+    /** Source mode rather than Live Preview, as a hotkey or command left it; kept for the next panel too. */
+    private static sourceMode = false;
+    /** Whether Ovi is working in the panel: its leaf is then the workspace's active one. */
+    private engaged = false;
+    private readonly workspaceRefs: EventRef[] = [];
+    private readonly stopEngage: () => void;
 
     constructor(doc: Document, file: TFile, host: HTMLElement, content: HTMLElement, plugin: LinkPreviewPlugin) {
         // Inside the main workspace, where the theme's note styles reach (Arc scopes its reading and Live Preview rules
@@ -444,6 +451,29 @@ class NoteSidePanel extends DockedSidePanel {
         const Leaf = WorkspaceLeaf as unknown as new (app: App) => WorkspaceLeaf;
         this.leaf = new Leaf(plugin.app);
         frame.appendChild((this.leaf as unknown as { containerEl: HTMLElement }).containerEl);
+        // Obsidian's commands and hotkeys (Find, the mode toggles, list and edit shortcuts) act on the workspace's active
+        // leaf, and Obsidian makes only a leaf of its layout active. While Ovi works in the panel its leaf is made the
+        // active one, so every command reaches the note as it does in a tab (Ovi, 4 Nov and 10 Dec).
+        this.leaf.detach = () => this.close();
+        const leafHistory = (this.leaf as WorkspaceLeaf & { history?: { back?: () => void; forward?: () => void } }).history;
+        if (leafHistory) {
+            leafHistory.back = () => this.goTo(this.at - 1);
+            leafHistory.forward = () => this.goTo(this.at + 1);
+        }
+        this.stopEngage = this.watchEngagement(doc);
+        const workspace = plugin.app.workspace;
+        // Obsidian's layout pass hands the active leaf back to one of its own; while Ovi is still in the panel it is
+        // taken back. A tab switch moves focus into that tab, which ends the engagement first.
+        this.workspaceRefs.push(workspace.on('active-leaf-change', leaf => {
+            if (leaf === this.leaf || !this.engaged) return;
+            (doc.defaultView ?? window).setTimeout(() => {
+                const focused = doc.activeElement;
+                // A panel whose page went to the background (another tab chosen) stays out of it.
+                if (this.engaged && this.host.isShown() && (!focused || focused === doc.body || this.element.contains(focused))) this.activate();
+            }, 0);
+        }));
+        // A hotkey or command that changes the view's mode also moves the panel's mode button and remembered mode.
+        this.workspaceRefs.push(workspace.on('layout-change', () => this.syncMode()));
         this.indents = new MutationObserver(records => this.fixListIndents(frame, records));
         this.indents.observe(frame, { subtree: true, attributes: true, attributeFilter: ['style'] });
         // An internal link in Reading view opens its note here; a modifier click keeps Obsidian's own meaning.
@@ -608,9 +638,98 @@ class NoteSidePanel extends DockedSidePanel {
         menu.showAtPosition({ x: rect.left, y: rect.bottom }, crumb.ownerDocument);
     }
 
+    /** Engaged from a press or focus inside the panel, until one lands in another leaf or on the page. */
+    private watchEngagement(doc: Document): () => void {
+        const inside = (target: EventTarget | null) => target instanceof Node && (this.element.contains(target) || this.divider.contains(target));
+        // The command palette, menus and suggesters open outside the panel and still act on its note.
+        const overlay = (target: EventTarget | null) => target instanceof Element && !!target.closest('.modal-container, .menu, .prompt, .suggestion-container, .tooltip, .notice-container');
+        const press = (event: Event) => {
+            if (inside(event.target)) this.engage();
+            else if (!overlay(event.target)) this.engaged = false;
+        };
+        const focus = (event: Event) => {
+            if (inside(event.target)) this.engage();
+            else if (event.target instanceof Element && event.target.closest('.workspace-leaf')) this.engaged = false;
+        };
+        doc.addEventListener('pointerdown', press, true);
+        doc.addEventListener('focusin', focus, true);
+        return () => {
+            doc.removeEventListener('pointerdown', press, true);
+            doc.removeEventListener('focusin', focus, true);
+        };
+    }
+
+    private engage() {
+        this.engaged = true;
+        this.activate();
+    }
+
+    isActive(): boolean {
+        return (this.plugin.app.workspace as unknown as ActiveLeafField).activeLeaf === this.leaf;
+    }
+
+    hasFocus(): boolean {
+        const focused = this.doc.activeElement;
+        return !!focused && focused !== this.doc.body && this.element.contains(focused) && this.host.isShown();
+    }
+
+    /** Makes the tab the panel sits on the active leaf again, for a command the note cannot take. */
+    handBack(): boolean {
+        const beside = this.hostLeaf();
+        if (!beside) return false;
+        this.engaged = false;
+        (this.plugin.app.workspace as unknown as ActiveLeafField).activeLeaf = null;
+        this.plugin.app.workspace.setActiveLeaf(beside, { focus: false });
+        return true;
+    }
+
+    takeBack() {
+        this.engaged = true;
+        this.activate();
+    }
+
+    /** The leaf of the page the panel sits on. */
+    private hostLeaf(): WorkspaceLeaf | null {
+        let beside: WorkspaceLeaf | null = null;
+        this.plugin.app.workspace.iterateAllLeaves(leaf => {
+            if (!beside && leaf !== this.leaf && leaf.view.containerEl.contains(this.host)) beside = leaf;
+        });
+        return beside;
+    }
+
+    /** Makes the panel's leaf the workspace's active one, the part of `setActiveLeaf` a leaf outside the layout needs. */
+    private activate() {
+        const active = this.plugin.app.workspace as unknown as ActiveLeafField;
+        if (active.activeLeaf === this.leaf || !this.element.isConnected) return;
+        active.activeLeaf = this.leaf;
+        active._activeEditor = null;
+    }
+
+    private syncMode() {
+        const view = this.leaf.view;
+        if (!(view instanceof MarkdownView) || view.file !== this.file) return;
+        const state = view.getState();
+        const mode: NotePanelMode = state.mode === 'preview' ? 'preview' : 'source';
+        const source = state.source === true;
+        if (mode === NoteSidePanel.mode && source === NoteSidePanel.sourceMode) return;
+        NoteSidePanel.mode = mode;
+        NoteSidePanel.sourceMode = source;
+        this.renderTitle();
+        this.announce();
+        // The view takes focus as it does in a tab, where Obsidian focuses the leaf it just switched (it refuses one outside
+        // its layout): left on the page, focus made the next Escape close the panel.
+        // The view is drawn in the next frame; focus waits for it.
+        (this.doc.defaultView ?? window).requestAnimationFrame(() => {
+            const focused = this.doc.activeElement;
+            if (!this.engaged || !this.element.isConnected || focused && focused !== this.doc.body && this.element.contains(focused)) return;
+            if (mode === 'preview') view.containerEl.querySelector<HTMLElement>('.markdown-preview-view')?.focus();
+            else view.editor.focus();
+        });
+    }
+
     private async open() {
         const file = this.file;
-        await this.leaf.openFile(file, { state: { mode: NoteSidePanel.mode, source: false } });
+        await this.leaf.openFile(file, { state: { mode: NoteSidePanel.mode, source: NoteSidePanel.sourceMode } });
         if (file !== this.file || !this.element.isConnected) return;
         this.announce();
     }
@@ -618,6 +737,7 @@ class NoteSidePanel extends DockedSidePanel {
     /** Reading view or Live Preview, kept for the next panel too. */
     private async setMode(mode: NotePanelMode) {
         NoteSidePanel.mode = mode;
+        NoteSidePanel.sourceMode = false;
         this.renderTitle();
         const view = this.leaf.view;
         if (view instanceof MarkdownView) {
@@ -697,6 +817,18 @@ class NoteSidePanel extends DockedSidePanel {
 
     protected closed() {
         this.indents.disconnect();
+        this.stopEngage();
+        const workspace = this.plugin.app.workspace;
+        for (const ref of this.workspaceRefs) workspace.offref(ref);
+        // The page the panel sat on becomes active again, as closing a tab activates its neighbour.
+        const active = workspace as unknown as ActiveLeafField;
+        if (active.activeLeaf === this.leaf) {
+            active.activeLeaf = null;
+            const next = this.hostLeaf() ?? workspace.getMostRecentLeaf();
+            if (next) workspace.setActiveLeaf(next, { focus: false });
+        }
+        // Obsidian's close commands reached `close` through the leaf's own `detach`; its prototype's detaches it now.
+        delete (this.leaf as Partial<Pick<WorkspaceLeaf, 'detach'>>).detach;
         try {
             this.leaf.detach();
         } catch {
@@ -707,6 +839,15 @@ class NoteSidePanel extends DockedSidePanel {
         this.plugin.forgetNotePanel(this);
         this.plugin.savePanels();
     }
+}
+
+/**
+ * The workspace's active leaf as Obsidian keeps it. Obsidian's public API only reads it (`getActiveViewOfType`), and its
+ * `setActiveLeaf` refuses a leaf outside the layout, so the note panel sets the field itself.
+ */
+interface ActiveLeafField {
+    activeLeaf: WorkspaceLeaf | null;
+    _activeEditor?: unknown;
 }
 
 /** Boards a side panel docks beside: Kanban's view and the Agents Board's own (`agb-board`). */
@@ -1024,6 +1165,7 @@ export default class LinkPreviewPlugin extends Plugin {
             // still fire for a plugin that was disabled before the layout settled.
             if (this.unloaded) return;
             this.registerGlobalHandler();
+            this.handCommandsToPanelTab();
             this.pendingPanels = this.loadSavedPanels();
             this.restorePanels();
             // A tab restored in the background loads its view only once shown: its panel comes back then.
@@ -1336,10 +1478,12 @@ export default class LinkPreviewPlugin extends Plugin {
                         closed = true;
                     }
                 }
-                // A note panel holds an editor, where Escape is an editing key: only its toolbar and divider close it.
+                // A note panel holds an editor, where Escape is an editing key: only its toolbar and divider close it. An
+                // active panel keeps an Escape that left focus nowhere: closing its Find in Reading view drops focus
+                // before this listener runs.
                 for (const panel of [...this.notePanels]) {
                     if (panel.doc !== doc) continue;
-                    if (unfocused || panel.divider.contains(focused) || focused?.closest('.preview-buttons') && panel.element.contains(focused)) {
+                    if (unfocused && !panel.isActive() || panel.divider.contains(focused) || focused?.closest('.preview-buttons') && panel.element.contains(focused)) {
                         panel.close();
                         closed = true;
                     }
@@ -3669,6 +3813,32 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
 
     forgetNotePanel(panel: NoteSidePanel) {
         this.notePanels.delete(panel);
+    }
+
+    /**
+     * A command that does not apply to a note panel's note (switching tabs needs a tab group) runs for the tab the panel
+     * sits on, as it would there. Obsidian runs every command and hotkey through `executeCommand`.
+     */
+    private handCommandsToPanelTab() {
+        const commands = (this.app as App & { commands: { executeCommand: (command: unknown, ...rest: unknown[]) => boolean } }).commands;
+        const original = commands.executeCommand;
+        let live = true;
+        const patched = (command: unknown, ...rest: unknown[]): boolean => {
+            const run = () => original.call(commands, command, ...rest) as boolean;
+            // Obsidian reports a command with a check as run whether or not it acted, so its check is asked first.
+            const check = (command as { checkCallback?: (checking: boolean) => unknown }).checkCallback;
+            const panel = live && check ? [...this.notePanels].find(candidate => candidate.isActive()) : undefined;
+            if (!panel || !check || check(true) || !panel.handBack()) return run();
+            const ran = run();
+            if (panel.hasFocus()) panel.takeBack();
+            return ran;
+        };
+        commands.executeCommand = patched;
+        // Another plugin may wrap it after this one: only a wrapper still on top is taken off, else it passes through.
+        this.register(() => {
+            live = false;
+            if (commands.executeCommand === patched) commands.executeCommand = original;
+        });
     }
 
     /** `api.openNote`: the note in the side panel beside the note or board `anchor` sits in. */
