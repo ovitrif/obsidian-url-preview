@@ -709,6 +709,9 @@ class NoteSidePanel extends DockedSidePanel {
     }
 }
 
+/** Boards a side panel docks beside: Kanban's view and the Agents Board's own (`agb-board`). */
+const BOARD_VIEWS: ReadonlySet<string> = new Set(['kanban', 'agb-board']);
+
 const GITHUB_BADGE_IGNORED_SELECTOR = '.kanban-plugin, .menu, .agb-menu-layer, .notice-container, .tooltip';
 
 interface GitHubPullRequestBadgeObserver {
@@ -3644,7 +3647,7 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
                 const host = leaf.view.containerEl;
                 const type = leaf.view.getViewType();
                 // A tab restored in the background is deferred: its view, not yet loaded, names its type already.
-                if (leaf.isDeferred || !host.isConnected || (type !== 'markdown' && type !== 'kanban')) {
+                if (leaf.isDeferred || !host.isConnected || (type !== 'markdown' && !BOARD_VIEWS.has(type))) {
                     waiting.push(one);
                     continue;
                 }
@@ -3677,7 +3680,7 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
         let leaf: WorkspaceLeaf | null = null;
         this.app.workspace.iterateAllLeaves((candidate) => {
             if (!leaf && candidate.view.containerEl.ownerDocument === doc && candidate.view.containerEl.contains(anchor) &&
-                (candidate.view instanceof MarkdownView || candidate.view.getViewType() === 'kanban')) leaf = candidate;
+                (candidate.view instanceof MarkdownView || BOARD_VIEWS.has(candidate.view.getViewType()))) leaf = candidate;
         });
         const host = (leaf as WorkspaceLeaf | null)?.view.containerEl;
         const content = host?.querySelector<HTMLElement>(':scope > .view-content');
@@ -3722,7 +3725,7 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
         // also has to be in the window the preview is in.
         const fits = (leaf: WorkspaceLeaf | null): leaf is WorkspaceLeaf => !!leaf &&
             leaf.view.containerEl.ownerDocument === entry.doc &&
-            (leaf.view instanceof MarkdownView || leaf.view.getViewType() === 'kanban');
+            (leaf.view instanceof MarkdownView || BOARD_VIEWS.has(leaf.view.getViewType()));
         // Beside the note or board the link was opened from, then the most recent one.
         const anchor = this.activePreview?.element === container ? this.activePreview.link : undefined;
         let note: WorkspaceLeaf | null = null;
