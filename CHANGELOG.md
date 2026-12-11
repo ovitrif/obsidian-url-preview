@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- The note side panel (`api.openNote`) moved to the Agents Board plugin; `api.closeSidePanel(doc)` lets it close a docked preview as it docks a note, and docking a preview closes the board's note panel.
+
 ### Added
 
 - Command **Preview link at cursor**, so a preview can be opened from the keyboard or on a touch device.

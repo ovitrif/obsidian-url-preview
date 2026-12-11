@@ -11,10 +11,8 @@ import {
     Component,
     Editor,
     TFile,
-    TFolder,
     MarkdownView,
     Menu,
-    MenuItem,
     Notice,
     Platform,
     Plugin,
@@ -27,7 +25,6 @@ import {
     setIcon,
     setTooltip,
 } from 'obsidian';
-import type { EventRef } from 'obsidian';
 
 type ModifierKeyType = 'meta' | 'ctrl' | 'alt' | 'shift';
 type ResizeDirection = 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
@@ -335,542 +332,15 @@ class PreviewSidePanel extends DockedSidePanel {
     }
 }
 
-/** The pseudo-address the note panel's zoom is kept under, beside the websites' own. */
-const NOTE_ZOOM_URL = 'https://note.url-preview.invalid/';
-/** Fired on the note panel after each render, with `{ path, scroller, mount }`; other plugins decorate it from there. */
-const NOTE_RENDER_EVENT = 'url-preview-note-render';
-
 /** The side panels kept across restarts, in the vault's local storage (`savePanels`). */
 const SIDE_PANELS_KEY = 'url-preview-side-panels';
 
 interface SavedSidePanel {
     /** The workspace leaf the panel sits on. */
     leaf: string;
-    /** A note panel's history: the notes' paths and the one shown. */
-    note?: { history: string[]; at: number };
     /** A docked preview's page. */
     url?: string;
 }
-/** Fired on the note panel as it closes, before it leaves the document. */
-const NOTE_CLOSE_EVENT = 'url-preview-note-close';
-/** Two Escapes in the note panel this close together close it. */
-const PANEL_ESCAPE_MS = 500;
-
-/**
- * A vault note docked beside a note or board, as a URL preview docks: its title, the zoom of the URL panel, Open in tab
- * and Close over the note rendered in reading view. It renders again whenever the note changes, and an internal link in
- * it opens its note in the panel. Other plugins open it with `api.openNote`.
- */
-/** How the note panel shows its note: Obsidian's own Reading view, or Live Preview to edit it (Ovi, 21 Oct). */
-type NotePanelMode = 'preview' | 'source';
-
-/** Obsidian's own list marker rule for Live Preview's wrapped-line indent. */
-/** A line given its indent this often is left as the editor draws it. */
-const MAX_INDENT_FIXES = 3;
-const LIST_MARKER = /^([>\s]*)(([*+-] |(\d+)([.)] ))(?:\[(.)\] )?)?/;
-
-class NoteSidePanel extends DockedSidePanel {
-    private file: TFile;
-    private readonly titleEl: HTMLElement;
-    /**
-     * A Markdown view of its own, outside the workspace layout: the note looks exactly as Reading view and Live Preview
-     * show it in a tab (the panel's own renderer spaced lists apart, Ovi 21 Oct), and an edit saves as it does there.
-     */
-    readonly leaf: WorkspaceLeaf;
-    private readonly modeBtn: HTMLButtonElement;
-    private readonly indents: MutationObserver;
-    /** The notes this panel showed, in order, and where it stands among them (Ovi, 22 Oct: history like a tab's). */
-    private readonly history: TFile[] = [];
-    private at = -1;
-    private readonly backBtn: HTMLButtonElement;
-    private readonly forwardBtn: HTMLButtonElement;
-    // Live Preview first: a note opened beside the board is usually opened to edit (Ovi, 3 Nov).
-    private static mode: NotePanelMode = 'source';
-    /** Source mode rather than Live Preview, as a hotkey or command left it; kept for the next panel too. */
-    private static sourceMode = false;
-    /** Whether Ovi is working in the panel: its leaf is then the workspace's active one. */
-    private engaged = false;
-    private readonly workspaceRefs: EventRef[] = [];
-    private reassert?: number;
-    private readonly stopEngage: () => void;
-
-    constructor(doc: Document, file: TFile, host: HTMLElement, content: HTMLElement, plugin: LinkPreviewPlugin) {
-        // Inside the main workspace, where the theme's note styles reach (Arc scopes its reading and Live Preview rules
-        // to `.workspace-split.mod-root`): the note looks as it does in a tab there (Ovi, 21 Oct).
-        const element = (host.closest<HTMLElement>('.workspace-split.mod-root') ?? doc.body).createDiv('hover-popup url-preview-note-panel');
-        super(doc, element, host, content, plugin);
-        this.file = file;
-        const buttons = element.createDiv('preview-buttons');
-        const navigation = buttons.createDiv('preview-note-navigation');
-        this.backBtn = this.historyButton(navigation, -1);
-        this.forwardBtn = this.historyButton(navigation, 1);
-        this.titleEl = buttons.createDiv('preview-note-title');
-        // The task's file name, which a click copies (Ovi, 21 Oct: "I want to see the task filename that I can click to copy").
-        this.titleEl.addEventListener('click', event => {
-            const crumb = (event.target as HTMLElement | null)?.closest<HTMLElement>('.preview-note-crumb');
-            if (crumb) {
-                event.stopPropagation();
-                this.openCrumb(crumb);
-                return;
-            }
-            const name = (event.target as HTMLElement | null)?.closest('.preview-note-name');
-            if (!name) return;
-            event.stopPropagation();
-            const text = this.file.basename;
-            void navigator.clipboard.writeText(text).then(() => new Notice(`Copied ${text}`), () => new Notice(`Could not copy ${text}`));
-        });
-        plugin.createNoteZoomControls(buttons, element);
-        this.modeBtn = buttons.createEl('button', { cls: 'clickable-icon preview-mode-button' });
-        this.modeBtn.addEventListener('click', event => {
-            event.stopPropagation();
-            void this.setMode(NoteSidePanel.mode === 'preview' ? 'source' : 'preview');
-        });
-        const openBtn = buttons.createEl('button', { cls: 'clickable-icon preview-open-button' });
-        setIcon(openBtn, 'columns-2');
-        plugin.setNoteToolbarTooltip(openBtn, 'Open to the right');
-        // This opens the note in a split to the right of the page the panel sits on, which takes the panel's place
-        // (Ovi, 18 Oct).
-        openBtn.addEventListener('click', event => {
-            event.stopPropagation();
-            const workspace = plugin.app.workspace;
-            let beside: WorkspaceLeaf | null = null;
-            workspace.iterateAllLeaves(leaf => {
-                if (!beside && leaf.view.containerEl.contains(host)) beside = leaf;
-            });
-            const found = beside as WorkspaceLeaf | null;
-            const leaf = found ? workspace.createLeafBySplit(found, 'vertical') : workspace.getLeaf('split', 'vertical');
-            void leaf.openFile(this.file, { active: true, state: { mode: NoteSidePanel.mode } });
-            this.close();
-        });
-        const closeBtn = buttons.createEl('button', { cls: 'clickable-icon preview-close-button' });
-        setIcon(closeBtn, 'x');
-        plugin.setNoteToolbarTooltip(closeBtn, 'Close');
-        closeBtn.addEventListener('click', event => {
-            event.stopPropagation();
-            this.close();
-        });
-        const wrapper = element.createDiv('preview-iframe-wrapper preview-scaled-viewport');
-        const frame = wrapper.createDiv('preview-frame url-preview-note-frame');
-        const Leaf = WorkspaceLeaf as unknown as new (app: App) => WorkspaceLeaf;
-        this.leaf = new Leaf(plugin.app);
-        frame.appendChild((this.leaf as unknown as { containerEl: HTMLElement }).containerEl);
-        // Obsidian's commands and hotkeys (Find, the mode toggles, list and edit shortcuts) act on the workspace's active
-        // leaf, and Obsidian makes only a leaf of its layout active. While Ovi works in the panel its leaf is made the
-        // active one, so every command reaches the note as it does in a tab (Ovi, 4 Nov and 10 Dec).
-        this.leaf.detach = () => this.close();
-        const leafHistory = (this.leaf as WorkspaceLeaf & { history?: { back?: () => void; forward?: () => void } }).history;
-        if (leafHistory) {
-            leafHistory.back = () => this.goTo(this.at - 1);
-            leafHistory.forward = () => this.goTo(this.at + 1);
-        }
-        this.stopEngage = this.watchEngagement(doc);
-        const workspace = plugin.app.workspace;
-        // Obsidian's layout pass hands the active leaf back to one of its own; while Ovi is still in the panel it is
-        // taken back. A tab switch moves focus into that tab, which ends the engagement first.
-        this.workspaceRefs.push(workspace.on('active-leaf-change', leaf => {
-            if (leaf === this.leaf || !this.engaged) return;
-            const win = doc.defaultView ?? window;
-            if (this.reassert !== undefined) win.clearTimeout(this.reassert);
-            this.reassert = win.setTimeout(() => {
-                this.reassert = undefined;
-                const focused = doc.activeElement;
-                // A panel whose page went to the background (another tab chosen) stays out of it.
-                if (this.engaged && this.host.isShown() && (!focused || focused === doc.body || this.element.contains(focused))) this.activate();
-            }, 0);
-        }));
-        // A hotkey or command that changes the view's mode also moves the panel's mode button and remembered mode.
-        this.workspaceRefs.push(workspace.on('layout-change', () => this.syncMode()));
-        this.indents = new MutationObserver(records => this.fixListIndents(frame, records));
-        this.indents.observe(frame, { subtree: true, attributes: true, attributeFilter: ['style'] });
-        // An internal link in Reading view opens its note here; a modifier click keeps Obsidian's own meaning.
-        frame.addEventListener('click', event => {
-            const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('.markdown-reading-view a.internal-link');
-            if (!link || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-            const href = link.getAttribute('data-href') ?? link.getAttribute('href') ?? '';
-            const dest = plugin.app.metadataCache.getFirstLinkpathDest(href.split('#')[0] ?? '', this.file.path);
-            event.preventDefault();
-            event.stopPropagation();
-            if (dest && dest.extension === 'md') this.show(dest);
-            else void plugin.app.workspace.openLinkText(href, this.file.path);
-        }, true);
-        this.start();
-        this.show(file);
-    }
-
-    /** Shows `file`; a note other than the current one goes on the history after it, dropping what was ahead. */
-    show(file: TFile) {
-        if (this.history[this.at] !== file) {
-            this.history.splice(this.at + 1, Infinity, file);
-            this.at = this.history.length - 1;
-        }
-        this.showAt(this.at);
-    }
-
-    private showAt(index: number) {
-        this.at = index;
-        this.file = this.history[index];
-        // Which note the panel shows, for other plugins: Agents Board outlines that note's card.
-        this.element.dataset.notePath = this.file.path;
-        this.renderTitle();
-        void this.open();
-        this.plugin.savePanels();
-    }
-
-    /** The history as `savePanels` keeps it: the notes' paths and where the panel stands among them. */
-    historyState(): { history: string[]; at: number } {
-        return { history: this.history.map(file => file.path), at: this.at };
-    }
-
-    /** The history a restart brought back, shown at `at`. */
-    restoreHistory(files: TFile[], at: number) {
-        this.history.splice(0, Infinity, ...files);
-        this.showAt(at);
-    }
-
-    /**
-     * Back (`step` -1) or forward (1) through the panel's history. Holding the button, or a right click, lists the notes
-     * further that way, nearest first, as a tab's arrows do.
-     */
-    private historyButton(parent: HTMLElement, step: -1 | 1): HTMLButtonElement {
-        const button = parent.createEl('button', { cls: `clickable-icon preview-navigation-${step < 0 ? 'back' : 'forward'}` });
-        setIcon(button, step < 0 ? 'arrow-left' : 'arrow-right');
-        this.plugin.setNoteToolbarTooltip(button, step < 0 ? 'Back' : 'Forward');
-        let hold: number | null = null;
-        let held = false;
-        const list = (event: MouseEvent) => {
-            const menu = new Menu();
-            for (let index = this.at + step; index >= 0 && index < this.history.length; index += step) {
-                const file = this.history[index];
-                menu.addItem(item => item.setTitle(file.basename).setIcon('file-text').onClick(() => this.goTo(index)));
-            }
-            const rect = button.getBoundingClientRect();
-            if (event.type === 'contextmenu') menu.showAtMouseEvent(event);
-            else menu.showAtPosition({ x: rect.left, y: rect.bottom }, button.ownerDocument);
-        };
-        const cancel = () => {
-            if (hold !== null) window.clearTimeout(hold);
-            hold = null;
-        };
-        button.addEventListener('pointerdown', event => {
-            if (event.button !== 0 || button.disabled) return;
-            held = false;
-            cancel();
-            hold = window.setTimeout(() => {
-                hold = null;
-                held = true;
-                list(event);
-            }, 400);
-        });
-        button.addEventListener('pointerup', cancel);
-        button.addEventListener('pointerleave', cancel);
-        button.addEventListener('contextmenu', event => {
-            event.preventDefault();
-            event.stopPropagation();
-            if (!button.disabled) list(event);
-        });
-        button.addEventListener('click', event => {
-            event.stopPropagation();
-            if (held) {
-                held = false;
-                return;
-            }
-            this.goTo(this.at + step);
-        });
-        return button;
-    }
-
-    /** The history entry at `index`; a note deleted since is dropped from it. */
-    private goTo(index: number) {
-        const file = this.history[index];
-        if (!file) return;
-        if (!this.plugin.app.vault.getFileByPath(file.path)) {
-            this.history.splice(index, 1);
-            if (index <= this.at) this.at--;
-            this.renderTitle();
-            return;
-        }
-        this.showAt(index);
-    }
-
-    private renderTitle() {
-        this.backBtn.disabled = this.at <= 0;
-        this.forwardBtn.disabled = this.at >= this.history.length - 1;
-        this.titleEl.empty();
-        // The note's folders as breadcrumbs, each opening its folder's docs (Ovi, 22 Oct: "access all docs related to a
-        // task… from within the title"), then the name, which copies.
-        const folders = this.file.parent && !this.file.parent.isRoot() ? this.file.parent.path.split('/') : [];
-        folders.forEach((segment, index) => {
-            const crumb = this.titleEl.createSpan({ cls: 'preview-note-crumb', text: segment });
-            crumb.dataset.path = folders.slice(0, index + 1).join('/');
-            this.titleEl.createSpan({ cls: 'preview-note-crumb-separator', text: '/' });
-        });
-        const name = this.titleEl.createSpan({ cls: 'preview-note-name', text: this.file.basename });
-        this.plugin.setNoteToolbarTooltip(name, `Copy ${this.file.basename}`);
-        setIcon(this.modeBtn, NoteSidePanel.mode === 'preview' ? 'pencil' : 'book-open');
-        this.plugin.setNoteToolbarTooltip(this.modeBtn, NoteSidePanel.mode === 'preview' ? 'Edit (Live Preview)' : 'Read (Reading view)');
-    }
-
-    /**
-     * A folder crumb's dropdown: Arc's breadcrumb menu when Arc offers it, its picks shown here (a new-tab pick in a tab);
-     * else Obsidian's menu of the folder, its subfolders as submenus.
-     */
-    private openCrumb(crumb: HTMLElement) {
-        const app = this.plugin.app;
-        const folder = app.vault.getFolderByPath(crumb.dataset.path ?? '');
-        if (!folder) return;
-        const open = (file: TFile, newTab: boolean) => {
-            if (newTab || file.extension !== 'md') void app.workspace.getLeaf('tab').openFile(file);
-            else this.show(file);
-        };
-        const arc = (app as App & { plugins?: { plugins?: Record<string, { api?: { openBreadcrumbMenu?: (anchor: HTMLElement, folderPath: string, currentPath: string, open: (file: TFile, newTab: boolean) => void) => boolean } }> } }).plugins?.plugins?.['arc-theme'];
-        if (arc?.api?.openBreadcrumbMenu?.(crumb, folder.path, this.file.path, open)) return;
-        const fill = (menu: Menu, from: TFolder) => {
-            const children = [...from.children].sort((a, b) => Number(b instanceof TFolder) - Number(a instanceof TFolder) || a.name.localeCompare(b.name));
-            for (const child of children) {
-                menu.addItem(item => {
-                    if (child instanceof TFolder) {
-                        item.setTitle(child.name).setIcon('folder');
-                        const sub = (item as MenuItem & { setSubmenu?: () => Menu }).setSubmenu?.();
-                        if (sub) fill(sub, child);
-                    } else if (child instanceof TFile) {
-                        item.setTitle(child.extension === 'md' ? child.basename : child.name).setIcon('file').setChecked(child === this.file).onClick(event => open(child, event instanceof MouseEvent && (event.metaKey || event.ctrlKey)));
-                    }
-                });
-            }
-        };
-        const menu = new Menu();
-        fill(menu, folder);
-        const rect = crumb.getBoundingClientRect();
-        menu.showAtPosition({ x: rect.left, y: rect.bottom }, crumb.ownerDocument);
-    }
-
-    /** Engaged from a press or focus inside the panel, until one lands in another leaf or on the page. */
-    private watchEngagement(doc: Document): () => void {
-        const inside = (target: EventTarget | null) => target instanceof Node && (this.element.contains(target) || this.divider.contains(target));
-        // The command palette, menus and suggesters open outside the panel and still act on its note.
-        const overlay = (target: EventTarget | null) => target instanceof Element && !!target.closest('.modal-container, .menu, .prompt, .suggestion-container, .tooltip, .notice-container');
-        const press = (event: Event) => {
-            if (inside(event.target)) this.engage();
-            else if (!overlay(event.target)) this.disengage();
-        };
-        const focus = (event: Event) => {
-            if (inside(event.target)) this.engage();
-            else if (event.target instanceof Element && event.target.closest('.workspace-leaf')) this.disengage();
-        };
-        doc.addEventListener('pointerdown', press, true);
-        doc.addEventListener('focusin', focus, true);
-        return () => {
-            doc.removeEventListener('pointerdown', press, true);
-            doc.removeEventListener('focusin', focus, true);
-        };
-    }
-
-    private engage() {
-        this.engaged = true;
-        this.activate();
-    }
-
-    /**
-     * Gives the active leaf back to the page the panel sits on at once: a board control that stops its click keeps it from
-     * Obsidian, which would leave the panel active. A click on another leaf still makes that one active after this.
-     */
-    private disengage() {
-        this.engaged = false;
-        const beside = this.isActive() ? this.hostLeaf() : null;
-        if (beside) this.setActiveField(beside);
-    }
-
-    /** Sets the active leaf field alone: no `active-leaf-change`, which the board and Arc react to. */
-    setActiveField(leaf: WorkspaceLeaf | null) {
-        const active = this.plugin.app.workspace as unknown as ActiveLeafField;
-        active.activeLeaf = leaf;
-        active._activeEditor = null;
-    }
-
-    isActive(): boolean {
-        return (this.plugin.app.workspace as unknown as ActiveLeafField).activeLeaf === this.leaf;
-    }
-
-    hasFocus(): boolean {
-        const focused = this.doc.activeElement;
-        return !!focused && focused !== this.doc.body && this.element.contains(focused) && this.host.isShown();
-    }
-
-    /** Makes the tab the panel sits on the active leaf again, for a command the note cannot take. */
-    handBack(): boolean {
-        const beside = this.hostLeaf();
-        if (!beside) return false;
-        this.engaged = false;
-        this.setActiveField(beside);
-        return true;
-    }
-
-    takeBack() {
-        this.engaged = true;
-        this.activate();
-    }
-
-    /** The leaf of the page the panel sits on. */
-    hostLeaf(): WorkspaceLeaf | null {
-        let beside: WorkspaceLeaf | null = null;
-        this.plugin.app.workspace.iterateAllLeaves(leaf => {
-            if (!beside && leaf !== this.leaf && leaf.view.containerEl.contains(this.host)) beside = leaf;
-        });
-        return beside;
-    }
-
-    /** Makes the panel's leaf the workspace's active one, the part of `setActiveLeaf` a leaf outside the layout needs. */
-    private activate() {
-        if (this.isActive() || !this.element.isConnected) return;
-        this.setActiveField(this.leaf);
-    }
-
-    private syncMode() {
-        const view = this.leaf.view;
-        if (!(view instanceof MarkdownView) || view.file !== this.file) return;
-        const state = view.getState();
-        const mode: NotePanelMode = state.mode === 'preview' ? 'preview' : 'source';
-        const source = state.source === true;
-        if (mode === NoteSidePanel.mode && source === NoteSidePanel.sourceMode) return;
-        NoteSidePanel.mode = mode;
-        NoteSidePanel.sourceMode = source;
-        this.renderTitle();
-        this.announce();
-        // The view takes focus as it does in a tab, where Obsidian focuses the leaf it just switched (it refuses one outside
-        // its layout): left on the page, focus made the next Escape close the panel.
-        // The view is drawn in the next frame; focus waits for it.
-        (this.doc.defaultView ?? window).requestAnimationFrame(() => {
-            const focused = this.doc.activeElement;
-            if (!this.engaged || !this.element.isConnected || focused && focused !== this.doc.body && this.element.contains(focused)) return;
-            if (mode === 'preview') view.containerEl.querySelector<HTMLElement>('.markdown-preview-view')?.focus();
-            else view.editor.focus();
-        });
-    }
-
-    private async open() {
-        const file = this.file;
-        await this.leaf.openFile(file, { state: { mode: NoteSidePanel.mode, source: NoteSidePanel.sourceMode } });
-        if (file !== this.file || !this.element.isConnected) return;
-        this.announce();
-    }
-
-    /** Reading view or Live Preview, kept for the next panel too. */
-    private async setMode(mode: NotePanelMode) {
-        NoteSidePanel.mode = mode;
-        NoteSidePanel.sourceMode = false;
-        this.renderTitle();
-        const view = this.leaf.view;
-        if (view instanceof MarkdownView) {
-            await view.setState({ ...view.getState(), mode, source: false }, { history: false });
-            if (mode === 'source') view.editor.focus();
-        } else await this.open();
-        this.announce();
-    }
-
-    private readonly fixedIndents = new WeakMap<HTMLElement, string>();
-    /** How often each line was given its indent: a line the editor keeps rewriting is left as the editor draws it. */
-    private readonly indentFixes = new WeakMap<HTMLElement, number>();
-    private readonly pendingIndents = new Set<HTMLElement>();
-
-    /**
-     * Live Preview indents a wrapped list line by its marker's width, measured in screen pixels and written as CSS
-     * pixels, so under the panel's zoom the indent shrinks twice. Each line Obsidian indents is measured again here
-     * and given its width at 100%, as a tab shows it. The lines are measured in the editor's own measure cycle, once a
-     * frame: measuring inside this observer made CodeMirror redraw the lines, which woke the observer again, and the
-     * window froze (Ovi, 3 Nov: switching the runbook to edit mode).
-     */
-    private fixListIndents(frame: HTMLElement, records: MutationRecord[]) {
-        const zoom = parseFloat(getComputedStyle(frame).getPropertyValue('zoom')) || 1;
-        const view = this.leaf.view;
-        if (zoom === 1 || !(view instanceof MarkdownView) || NoteSidePanel.mode !== 'source') return;
-        for (const record of records) {
-            const line = record.target;
-            if (!(line instanceof HTMLElement) || !line.classList.contains('cm-line')) continue;
-            const written = line.style.paddingInlineStart;
-            if (!written || this.fixedIndents.get(line) === written || (this.indentFixes.get(line) ?? 0) >= MAX_INDENT_FIXES) continue;
-            this.pendingIndents.add(line);
-        }
-        if (!this.pendingIndents.size) return;
-        const cm = (view.editor as unknown as { cm: EditorView }).cm;
-        cm.requestMeasure({
-            key: this.pendingIndents,
-            read: () => {
-                const sizes: [HTMLElement, number][] = [];
-                for (const line of this.pendingIndents) {
-                    if (!line.isConnected || !cm.contentDOM.contains(line)) continue;
-                    const from = cm.state.doc.lineAt(cm.posAtDOM(line, 0));
-                    const marker = LIST_MARKER.exec(from.text)?.[0];
-                    const end = marker ? cm.coordsAtPos(from.from + marker.length, 1) : null;
-                    if (!end) continue;
-                    // The indent pair leaves the first line where it starts, so the marker's end is measured in place.
-                    const rect = line.getBoundingClientRect();
-                    const size = Math.floor(Math.abs(end.right - (rect.left + parseFloat(getComputedStyle(line).borderLeftWidth))) / zoom);
-                    if (size) sizes.push([line, size]);
-                }
-                this.pendingIndents.clear();
-                return sizes;
-            },
-            write: sizes => {
-                for (const [line, size] of sizes) {
-                    this.fixedIndents.set(line, `${size}px`);
-                    this.indentFixes.set(line, (this.indentFixes.get(line) ?? 0) + 1);
-                    line.setCssStyles({ textIndent: `${-size}px`, paddingInlineStart: `${size}px` });
-                }
-            },
-        });
-    }
-
-    /** Arc's sticky headings follow the panel's note (NOTE_RENDER_EVENT in AGENTS.md). */
-    private announce() {
-        const view = this.leaf.view;
-        const scroller = view.containerEl.querySelector<HTMLElement>(NoteSidePanel.mode === 'preview' ? '.markdown-preview-view' : '.cm-scroller');
-        if (!scroller) return;
-        this.element.dispatchEvent(new CustomEvent(NOTE_RENDER_EVENT, {
-            bubbles: true,
-            detail: { path: this.file.path, scroller, mount: scroller.parentElement },
-        }));
-    }
-
-    protected position() {
-        this.plugin.positionNotePanel(this.element, this.host, this.content);
-    }
-
-    protected closed() {
-        this.indents.disconnect();
-        this.stopEngage();
-        if (this.reassert !== undefined) (this.doc.defaultView ?? window).clearTimeout(this.reassert);
-        const workspace = this.plugin.app.workspace;
-        for (const ref of this.workspaceRefs) workspace.offref(ref);
-        // The page the panel sat on becomes active again, as closing a tab activates its neighbour.
-        const active = workspace as unknown as ActiveLeafField;
-        if (active.activeLeaf === this.leaf) {
-            this.setActiveField(null);
-            const next = this.hostLeaf() ?? workspace.getMostRecentLeaf();
-            if (next) workspace.setActiveLeaf(next, { focus: false });
-        }
-        // Obsidian's close commands reached `close` through the leaf's own `detach`; its prototype's detaches it now.
-        delete (this.leaf as Partial<Pick<WorkspaceLeaf, 'detach'>>).detach;
-        try {
-            this.leaf.detach();
-        } catch {
-            this.leaf.view?.unload();
-        }
-        this.element.dispatchEvent(new CustomEvent(NOTE_CLOSE_EVENT, { bubbles: true }));
-        this.element.remove();
-        this.plugin.forgetNotePanel(this);
-        this.plugin.savePanels();
-    }
-}
-
-/**
- * The workspace's active leaf as Obsidian keeps it. Obsidian's public API only reads it (`getActiveViewOfType`), and its
- * `setActiveLeaf` refuses a leaf outside the layout, so the note panel sets the field itself.
- */
-interface ActiveLeafField {
-    activeLeaf: WorkspaceLeaf | null;
-    _activeEditor?: unknown;
-}
-
 /** Boards a side panel docks beside: Kanban's view and the Agents Board's own (`agb-board`). */
 const BOARD_VIEWS: ReadonlySet<string> = new Set(['kanban', 'agb-board']);
 
@@ -1120,22 +590,20 @@ export interface UrlPreviewApi {
      */
     open(url: string, options: { anchor: HTMLElement; side?: boolean }): boolean;
     /**
-     * Shows a vault note in the side panel beside the note or board `anchor` sits in, as a docked URL preview sits there:
-     * reading view, the panel's zoom, Open in tab and Close. It takes the place of a URL preview docked there, and a URL
-     * docked later takes its place. `path` is a vault path or a link text. False when there is no such note, or no note or
-     * board around `anchor` to dock beside.
+     * Closes the preview docked or floating in `doc`: the Agents Board does this as it docks a card's note there, one side
+     * panel per window.
      */
-    openNote(path: string, options: { anchor: HTMLElement }): boolean;
+    closeSidePanel(doc: Document): void;
 }
 
 export default class LinkPreviewPlugin extends Plugin {
     settings: LinkPreviewSettings;
     readonly api: UrlPreviewApi = {
         open: (url, options) => this.openPreviewForUrl(url, options.anchor, options.side === true),
-        openNote: (path, options) => this.openNoteForPath(path, options.anchor),
+        closeSidePanel: (doc) => this.closeSidePanel(doc),
     };
-    /** The note panels open, one per window at most. */
-    private readonly notePanels = new Set<NoteSidePanel>();
+    /** Saved note panels from before the note panel moved to the Agents Board (11 Dec), kept for it to read. */
+    private foreignPanels: unknown[] = [];
     /** Side panels saved before a restart whose page has not loaded yet; `restorePanels` reopens them once it has. */
     private pendingPanels: SavedSidePanel[] = [];
     private restoringPanels = false;
@@ -1148,8 +616,6 @@ export default class LinkPreviewPlugin extends Plugin {
         returnFocusTo?: HTMLElement
     };
     private editorEscapeArmed = false;
-    /** The note panel and time of the last Escape inside it, so a quick second Escape closes it. */
-    private panelEscape: { panel: NoteSidePanel; at: number } | null = null;
     private lastMouseX = 0;
     private lastMouseY = 0;
     private lastMoveX = 0;
@@ -1178,7 +644,6 @@ export default class LinkPreviewPlugin extends Plugin {
         await this.loadSettings();
         this.registerEvent(this.app.workspace.on('layout-change', () => {
             for (const entry of this.previewCache.values()) entry.dock?.updateBounds();
-            for (const panel of this.notePanels) panel.updateBounds();
         }));
         await this.removeLegacyPreviewCache();
         
@@ -1188,7 +653,6 @@ export default class LinkPreviewPlugin extends Plugin {
             // still fire for a plugin that was disabled before the layout settled.
             if (this.unloaded) return;
             this.registerGlobalHandler();
-            this.handCommandsToPanelTab();
             this.pendingPanels = this.loadSavedPanels();
             this.restorePanels();
             // A tab restored in the background loads its view only once shown: its panel comes back then.
@@ -1445,12 +909,6 @@ export default class LinkPreviewPlugin extends Plugin {
                     }
                 }
             };
-            // Obsidian closes an editor's Find on Escape before this listener too, moving focus to the note: note when
-            // focus leaves a Find bar, and let that Escape count as Find's, not as the first of a double Escape.
-            let findClosedAt = -1;
-            scope.registerDomEvent(doc, 'focusout', (e: FocusEvent) => {
-                if (e.target instanceof Element && e.target.closest('.document-search-container')) findClosedAt = performance.now();
-            }, { capture: true });
             const menus = new MutationObserver(noteMenuRemovals);
             menus.observe(doc.body, { childList: true });
             scope.register(() => menus.disconnect());
@@ -1459,7 +917,6 @@ export default class LinkPreviewPlugin extends Plugin {
                 // roughly every 30 ms, which must not count as a deliberate second press.
                 if (e.key !== 'Escape') {
                     this.editorEscapeArmed = false;
-                    this.panelEscape = null;
                     return;
                 }
                 // The shortcut inside a previewed page filters these too; without it
@@ -1474,10 +931,7 @@ export default class LinkPreviewPlugin extends Plugin {
                 if (focused instanceof HTMLInputElement && focused.closest('.preview-buttons')) return;
                 // An open menu, popover, dialog, suggester or board search owns this Escape: closing a panel under it too
                 // loses the panel, and it is no first press of a double Escape.
-                if (doc.querySelector('.menu, .agb-search, .modal-container, .prompt, .suggestion-container')) {
-                    this.panelEscape = null;
-                    return;
-                }
+                if (doc.querySelector('.menu, .agb-search, .modal-container, .prompt, .suggestion-container')) return;
                 noteMenuRemovals(menus.takeRecords());
                 if (menuClosedAt >= e.timeStamp) return;
                 // A floating preview closes wherever focus is: unlike the panel, Escape is
@@ -1510,30 +964,6 @@ export default class LinkPreviewPlugin extends Plugin {
                     if (unfocused || entry.element.contains(focused) || entry.dock.divider.contains(focused)) {
                         entry.dock.close();
                         closed = true;
-                    }
-                }
-                // A note panel holds an editor, where Escape is an editing key: only its toolbar and divider close it. An
-                // active panel keeps an Escape that left focus nowhere: closing its Find in Reading view drops focus
-                // before this listener runs.
-                // In the note itself, a single Escape stays the editor's (Find, a selection, Vim); a quick second one,
-                // with nothing typed between, closes the panel.
-                for (const panel of [...this.notePanels]) {
-                    if (panel.doc !== doc || !panel.host.isShown()) continue;
-                    if (unfocused && !panel.isActive() || panel.divider.contains(focused) || focused?.closest('.preview-buttons') && panel.element.contains(focused)) {
-                        panel.close();
-                        closed = true;
-                    } else if (findClosedAt >= e.timeStamp || focused?.closest('.document-search-container') && panel.element.contains(focused)) {
-                        // This Escape closes the panel's Find; the next pair closes the panel.
-                        this.panelEscape = null;
-                    } else if (panel.element.contains(focused) || unfocused && panel.isActive()) {
-                        const last = this.panelEscape;
-                        if (last?.panel === panel && e.timeStamp - last.at < PANEL_ESCAPE_MS) {
-                            this.panelEscape = null;
-                            panel.close();
-                            closed = true;
-                        } else {
-                            this.panelEscape = { panel, at: e.timeStamp };
-                        }
                     }
                 }
                 if (closed) e.preventDefault();
@@ -3777,23 +3207,6 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
         this.applyPreviewViewportProps(entry.element, entry.controller.currentUrl);
     }
 
-    /** Places a note panel as `positionDockPreview` places a docked preview: the page's right part, the zoom applied. */
-    positionNotePanel(element: HTMLElement, host: HTMLElement, content: HTMLElement) {
-        const rect = host.getBoundingClientRect();
-        const page = content.getBoundingClientRect();
-        element.toggleClass('is-cached', rect.width === 0 || page.height === 0);
-        this.applyPreviewBounds(element, { left: page.right, top: page.top, width: Math.max(0, rect.right - page.right), height: page.height });
-        this.applyPreviewViewportProps(element, NOTE_ZOOM_URL);
-    }
-
-    createNoteZoomControls(buttons: HTMLElement, element: HTMLElement) {
-        this.createZoomControls(buttons, element, () => NOTE_ZOOM_URL);
-    }
-
-    setNoteToolbarTooltip(el: HTMLElement, label: string) {
-        this.setToolbarTooltip(el, label);
-    }
-
     /** The id of the workspace leaf whose view is `host`. */
     private leafIdOf(host: HTMLElement): string | null {
         let id: string | null = null;
@@ -3805,7 +3218,10 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
 
     private loadSavedPanels(): SavedSidePanel[] {
         const saved: unknown = this.app.loadLocalStorage(SIDE_PANELS_KEY);
-        return Array.isArray(saved) ? saved.filter((one): one is SavedSidePanel => typeof (one as SavedSidePanel | null)?.leaf === 'string') : [];
+        if (!Array.isArray(saved)) return [];
+        // A note panel saved before it moved to the Agents Board stays in the list for it to carry over.
+        this.foreignPanels = saved.filter(one => typeof (one as { url?: unknown } | null)?.url !== 'string');
+        return saved.filter((one): one is SavedSidePanel => typeof (one as SavedSidePanel | null)?.leaf === 'string' && typeof (one as SavedSidePanel).url === 'string');
     }
 
     /**
@@ -3815,17 +3231,13 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
     savePanels() {
         if (this.unloaded || this.restoringPanels) return;
         const saved: SavedSidePanel[] = [];
-        for (const panel of this.notePanels) {
-            const leaf = this.leafIdOf(panel.host);
-            if (leaf) saved.push({ leaf, note: panel.historyState() });
-        }
         for (const entry of this.previewCache.values()) {
             if (!entry.dock) continue;
             const leaf = this.leafIdOf(entry.dock.host);
             if (leaf) saved.push({ leaf, url: this.getPreviewFrameUrl(entry.controller) });
         }
         for (const one of this.pendingPanels) if (!saved.some(other => other.leaf === one.leaf)) saved.push(one);
-        this.app.saveLocalStorage(SIDE_PANELS_KEY, saved);
+        this.app.saveLocalStorage(SIDE_PANELS_KEY, [...saved, ...this.foreignPanels]);
     }
 
     /** Reopens each saved panel whose page has loaded; one whose tab is gone is dropped, one still loading waits. */
@@ -3843,14 +3255,7 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
                     waiting.push(one);
                     continue;
                 }
-                if (one.note) {
-                    const files = one.note.history.map(path => this.app.vault.getFileByPath(path)).filter((file): file is TFile => !!file);
-                    const at = Math.min(Math.max(0, one.note.at - one.note.history.slice(0, one.note.at).filter(path => !this.app.vault.getFileByPath(path)).length), files.length - 1);
-                    if (!files.length || !this.openNoteForPath(files[at].path, host)) continue;
-                    [...this.notePanels].find(panel => panel.host === host)?.restoreHistory(files, at);
-                } else if (one.url) {
-                    this.openPreviewForUrl(one.url, host, true);
-                }
+                if (one.url) this.openPreviewForUrl(one.url, host, true);
             }
         } finally {
             this.restoringPanels = false;
@@ -3859,76 +3264,10 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
         this.savePanels();
     }
 
-    forgetNotePanel(panel: NoteSidePanel) {
-        this.notePanels.delete(panel);
-        if (this.panelEscape?.panel === panel) this.panelEscape = null;
-    }
-
-    /**
-     * A command that does not apply to a note panel's note (switching tabs needs a tab group) runs for the tab the panel
-     * sits on, as it would there. Obsidian runs every command and hotkey through `executeCommand`.
-     */
-    private handCommandsToPanelTab() {
-        const commands = (this.app as App & { commands: { executeCommand: (command: unknown, ...rest: unknown[]) => boolean } }).commands;
-        const original = commands.executeCommand;
-        let live = true;
-        const patched = (command: unknown, ...rest: unknown[]): boolean => {
-            const run = () => original.call(commands, command, ...rest) as boolean;
-            // Obsidian reports a command with a check as run whether or not it acted, so its check is asked first.
-            const check = (command as { checkCallback?: (checking: boolean) => unknown }).checkCallback;
-            const panel = live && check ? [...this.notePanels].find(candidate => candidate.isActive()) : undefined;
-            const beside = panel?.hostLeaf();
-            if (!panel || !check || !beside || check.call(command, true)) return run();
-            // Asked of the panel's tab with the field alone; a command neither can take leaves the panel as it was.
-            let besideCan = false;
-            panel.setActiveField(beside);
-            try {
-                besideCan = !!check.call(command, true);
-            } finally {
-                if (!besideCan) panel.setActiveField(panel.leaf);
-            }
-            if (!besideCan) return run();
-            panel.handBack();
-            try {
-                return run();
-            } finally {
-                if (panel.hasFocus()) panel.takeBack();
-            }
-        };
-        commands.executeCommand = patched;
-        // Another plugin may wrap it after this one: only a wrapper still on top is taken off, else it passes through.
-        this.register(() => {
-            live = false;
-            if (commands.executeCommand === patched) commands.executeCommand = original;
-        });
-    }
-
-    /** `api.openNote`: the note in the side panel beside the note or board `anchor` sits in. */
-    private openNoteForPath(path: string, anchor: HTMLElement): boolean {
-        if (this.unloaded || !anchor.isConnected) return false;
-        const file = this.app.vault.getFileByPath(path) ?? this.app.metadataCache.getFirstLinkpathDest(path, '');
-        if (!file || file.extension !== 'md') return false;
-        const doc = anchor.ownerDocument;
-        let leaf: WorkspaceLeaf | null = null;
-        this.app.workspace.iterateAllLeaves((candidate) => {
-            if (!leaf && candidate.view.containerEl.ownerDocument === doc && candidate.view.containerEl.contains(anchor) &&
-                (candidate.view instanceof MarkdownView || BOARD_VIEWS.has(candidate.view.getViewType()))) leaf = candidate;
-        });
-        const host = (leaf as WorkspaceLeaf | null)?.view.containerEl;
-        const content = host?.querySelector<HTMLElement>(':scope > .view-content');
-        if (!host || !content) return false;
-        const open = [...this.notePanels].find(panel => panel.doc === doc);
-        if (open && open.host === host) {
-            open.show(file);
-            return true;
-        }
-        open?.close();
-        this.cleanupActivePreview();
-        for (const other of this.previewCache.values()) if (other.doc === doc) other.dock?.close();
-        this.notePanels.add(new NoteSidePanel(doc, file, host, content, this));
-        // The panel saved itself while it was made, before it was on the list.
-        this.savePanels();
-        return true;
+    /** `api.closeSidePanel`: the preview docked or floating in `doc` closes, for the Agents Board's note panel. */
+    private closeSidePanel(doc: Document) {
+        if (this.activePreview?.doc === doc) this.cleanupActivePreview();
+        for (const entry of this.previewCache.values()) if (entry.doc === doc) entry.dock?.close();
     }
 
     private dockPreview(container: HTMLElement) {
@@ -3984,8 +3323,9 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
         for (const other of this.previewCache.values()) {
             if (other.doc === entry.doc) other.dock?.close();
         }
-        // One side panel per window: a docked URL takes the note panel's place.
-        for (const panel of [...this.notePanels]) if (panel.doc === entry.doc) panel.close();
+        // One side panel per window: a docked URL takes the place of the Agents Board's note panel.
+        const board = (this.app as App & { plugins?: { plugins?: Record<string, { api?: { closeNotePanel?: (doc: Document) => void } } | undefined> } }).plugins?.plugins?.['agents-board'];
+        board?.api?.closeNotePanel?.(entry.doc);
         const rect = container.getBoundingClientRect();
         entry.floatingBounds = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
         entry.floatingAnchor = this.activePreview?.link;
@@ -4548,7 +3888,6 @@ private formatGitHubHoverCardDisplayTitle(data: GitHubHoverCardData): GitHubHove
             doc.body.removeClass('url-preview-hide-close-button');
         }
         this.cleanupActivePreview();
-        for (const panel of [...this.notePanels]) panel.close();
         // One preview that fails to tear down must not abort the rest of the unload.
         for (const entry of [...this.previewCache.values()]) {
             try {
