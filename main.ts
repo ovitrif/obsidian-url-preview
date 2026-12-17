@@ -645,13 +645,13 @@ export default class LinkPreviewPlugin extends Plugin {
         this.registerEvent(this.app.workspace.on('layout-change', () => {
             for (const entry of this.previewCache.values()) entry.dock?.updateBounds();
         }));
-        await this.removeLegacyPreviewCache();
-        
         // Defer setup until layout is ready
         this.app.workspace.onLayoutReady(() => {
             // onLayoutReady is a workspace queue, not a component registration, so it can
             // still fire for a plugin that was disabled before the layout settled.
             if (this.unloaded) return;
+            // Old caches are cleaned up once the app is open, so the file checks don't slow Obsidian's startup.
+            void this.removeLegacyPreviewCache();
             this.registerGlobalHandler();
             this.pendingPanels = this.loadSavedPanels();
             this.restorePanels();
